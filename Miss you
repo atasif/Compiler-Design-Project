@@ -1,0 +1,600 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+
+#define MAX_CMD_LEN   256
+#define MAX_VAR_NAME  32
+#define MAX_VARS      64
+#define NUMBUF_SIZE   64
+
+typedef enum {
+	TOK_EOF = 0,
+	TOK_NUMBER,
+	TOK_ID,
+	TOK_PLUS, TOK_MINUS, TOK_MUL, TOK_DIV, TOK_MOD, TOK_POW,
+	TOK_LPAREN, TOK_RPAREN,
+	TOK_ASSIGN
+} TokenType;
+
+typedef struct {
+	TokenType type;
+	char text[MAX_VAR_NAME]; 
+	double value;            
+	size_t startPos;         
+	size_t endPos;
+} Token;
+
+typedef struct {
+	char name[MAX_VAR_NAME];
+	double val;
+	int isConst; 
+} Variable;
+
+static Variable symTable[MAX_VARS];
+static int varCount = 0;
+
+static const char *cursor = NULL; 
+static size_t curPos = 0;         
+static Token currentToken;
+
+static int errorFlag = 0;         
+static char errorMsg[128];       
+static size_t errorPos = 0;      
+
+static int printPrecision = 2;   
+
+
+static void setError(const char *msg, size_t pos) {
+	if (!errorFlag) {
+		errorFlag = 1;
+		errorPos = pos;
+		snprintf(errorMsg, sizeof(errorMsg), "%s", msg);
+	}
+}
+
+static void clearError(void) {
+	errorFlag = 0;
+	errorMsg[0] = '\0';
+	errorPos = 0;
+}
+
+static void printErrorContext(const char *line) {
+	if (!errorFlag || !line) return;
+	fprintf(stderr, "Error: %s\n", errorMsg);
+	fprintf(stderr, "       %s\n", line);
+	fprintf(stderr, "       ");
+	for (size_t i = 0; i < errorPos; i++) fputc(' ', stderr);
+	fputc('^', stderr);
+	fputc('\n', stderr);
+}
+
+
+static void initTable(void) {
+	varCount = 0;
+	snprintf(symTable[varCount].name, sizeof(symTable[varCount].name), "pi");
+	symTable[varCount].val = 3.14159265358979323846;
+	symTable[varCount].isConst = 1;
+	varCount++;
+
+	snprintf(symTable[varCount].name, sizeof(symTable[varCount].name), "e");
+	symTable[varCount].val = 2.71828182845904523536;
+	symTable[varCount].isConst = 1;
+	varCount++;
+}
+
+static int findVar(const char *name) {
+	for (int i = 0; i < varCount; i++) {
+		if (strcmp(symTable[i].name, name) == 0) return i;
+	}
+	return -1;
+}
+
+static void setVar(const char *name, double val) {
+	if (!name || name[0] == '\0') {
+		printf("Error: Invalid variable name\n");
+		return;
+	}
+	int idx = findVar(name);
+	if (idx != -1) {
+		if (symTable[idx].isConst) {
+			printf("Error: Cannot write to constant '%s'\n", name);
+			return;
+		}
+		symTable[idx].val = val;
+	} else {
+		if (varCount < MAX_VARS) {
+			snprintf(symTable[varCount].name, sizeof(symTable[varCount].name), "%s", name);
+			symTable[varCount].val = val;
+			symTable[varCount].isConst = 0;
+			varCount++;
+		} else {
+			printf("Error: Variable memory full.\n");
+		}
+	}
+}
+
+static double getVar(const char *name) {
+	int idx = findVar(name);
+	if (idx != -1) return symTable[idx].val;
+	printf("Error: Unknown variable '%s'\n", name);
+	return 0.0;
+	
+}
+
+static void listVars(void) {
+	printf("\n--- Memory ---\n");
+	for (int i = 0; i < varCount; i++) {
+		printf(" %s = %.*f %s\n",
+		       symTable[i].name, printPrecision, symTable[i].val,
+		       symTable[i].isConst ? "[const]" : "");
+	}
+	printf("--------------\n");
+}
+
+
+static void skipSpaces(void) {
+	while (*cursor && isspace((unsigned char)*cursor)) {
+		cursor++;
+		curPos++;
+	}
+}
+
+static void advance(void) {
+	skipSpaces();
+
+	currentToken.startPos = curPos;
+	currentToken.endPos = curPos;
+	currentToken.text[0] = '\0';
+	currentToken.value = 0;
+
+	if (*cursor == '\0') {
+		currentToken.type = TOK_EOF;
+		return;
+	}
+
+	if (isdigit((unsigned char)*cursor) || *cursor == '.') {
+		char buffer[NUMBUF_SIZE];
+		size_t i = 0;
+		int hasDot = 0;
+
+		if (*cursor == '.') {
+			hasDot = 1;
+			buffer[i++] = *cursor++;
+			curPos++;
+		}
+
+		while (isdigit((unsigned char)*cursor) || (*cursor == '.' && !hasDot)) {
+			if (*cursor == '.') hasDot = 1;
+			if (i < NUMBUF_SIZE - 1) {
+				buffer[i++] = *cursor;
+			}
+			cursor++;
+			curPos++;
+		}
+		buffer[i] = '\0';
+
+		currentToken.type = TOK_NUMBER;
+		currentToken.value = strtod(buffer, NULL);
+		currentToken.endPos = curPos;
+		return;
+	}
+
+	if (isalpha((unsigned char)*cursor) || *cursor == '_') {
+		size_t i = 0;
+		while (isalnum((unsigned char)*cursor) || *cursor == '_') {
+			if (i < sizeof(currentToken.text) - 1) {
+				currentToken.text[i++] = *cursor;
+			}
+			cursor++;
+			curPos++;
+		}
+		currentToken.text[i] = '\0';
+		currentToken.type = TOK_ID;
+		currentToken.endPos = curPos;
+		return;
+	}
+
+	char c = *cursor;
+	cursor++;
+	curPos++;
+
+	switch (c) {
+	case '+':
+		currentToken.type = TOK_PLUS;
+		break;
+	case '-':
+		currentToken.type = TOK_MINUS;
+		break;
+	case '*':
+		currentToken.type = TOK_MUL;
+		break;
+	case '/':
+		currentToken.type = TOK_DIV;
+		break;
+	case '%':
+		currentToken.type = TOK_MOD;
+		break;
+	case '^':
+		currentToken.type = TOK_POW;
+		break;
+	case '(':
+		currentToken.type = TOK_LPAREN;
+		break;
+	case ')':
+		currentToken.type = TOK_RPAREN;
+		break;
+	case '=':
+		currentToken.type = TOK_ASSIGN;
+		break;
+	default:
+		currentToken.type = TOK_EOF; 
+		setError("Unknown character", currentToken.startPos);
+		break;
+	}
+	currentToken.endPos = curPos;
+}
+
+static double parseExpr(void);
+
+static double evalTrig(const char *name, double deg) {
+	const double eps = 1e-9;
+	double rad = deg * M_PI / 180.0;
+
+	if (strcmp(name, "sin") == 0) {
+		if (fabs(deg - 0.0) < eps)  return 0.0;
+		if (fabs(deg - 30.0) < eps) return 0.5;
+		if (fabs(deg - 45.0) < eps) return 1.0 / sqrt(2.0);
+		if (fabs(deg - 60.0) < eps) return sqrt(3.0) / 2.0;
+		if (fabs(deg - 90.0) < eps) return 1.0;
+		return sin(rad);
+	}
+
+	if (strcmp(name, "cos") == 0) {
+		if (fabs(deg - 0.0) < eps)  return 1.0;
+		if (fabs(deg - 30.0) < eps) return sqrt(3.0) / 2.0;
+		if (fabs(deg - 45.0) < eps) return 1.0 / sqrt(2.0);
+		if (fabs(deg - 60.0) < eps) return 0.5;
+		if (fabs(deg - 90.0) < eps) return 0.0;
+		return cos(rad);
+	}
+
+	if (strcmp(name, "tan") == 0) {
+		if (fabs(deg - 0.0) < eps)  return 0.0;
+		if (fabs(deg - 30.0) < eps) return 1.0 / sqrt(3.0);
+		if (fabs(deg - 45.0) < eps) return 1.0;
+		if (fabs(deg - 60.0) < eps) return sqrt(3.0);
+		if (fabs(deg - 90.0) < eps) {
+			printf("Error: Value undefined for this angle.\n");
+			return 0.0;
+		}
+		return tan(rad);
+	}
+
+	if (strcmp(name, "cosec") == 0 || strcmp(name, "csc") == 0) {
+		if (fabs(deg - 0.0) < eps) {
+			printf("Error: Value undefined for this angle.\n");
+			return 0.0;
+		}
+		if (fabs(deg - 30.0) < eps) return 2.0;
+		if (fabs(deg - 45.0) < eps) return sqrt(2.0);
+		if (fabs(deg - 60.0) < eps) return 2.0 / sqrt(3.0);
+		if (fabs(deg - 90.0) < eps) return 1.0;
+		{
+			double s = sin(rad);
+			if (fabs(s) < 1e-15) {
+				printf("Error: Value undefined for this angle.\n");
+				return 0.0;
+			}
+			return 1.0 / s;
+		}
+	}
+
+	if (strcmp(name, "sec") == 0) {
+		if (fabs(deg - 90.0) < eps) {
+			printf("Error: Value undefined for this angle.\n");
+			return 0.0;
+		}
+		if (fabs(deg - 0.0) < eps)  return 1.0;
+		if (fabs(deg - 30.0) < eps) return 2.0 / sqrt(3.0);
+		if (fabs(deg - 45.0) < eps) return sqrt(2.0);
+		if (fabs(deg - 60.0) < eps) return 2.0;
+		{
+			double c = cos(rad);
+			if (fabs(c) < 1e-15) {
+				printf("Error: Value undefined for this angle.\n");
+				return 0.0;
+			}
+			return 1.0 / c;
+		}
+	}
+
+	if (strcmp(name, "cot") == 0) {
+		if (fabs(deg - 0.0) < eps) {
+			printf("Error: Value undefined for this angle.\n");
+			return 0.0;
+		}
+		if (fabs(deg - 30.0) < eps) return sqrt(3.0);
+		if (fabs(deg - 45.0) < eps) return 1.0;
+		if (fabs(deg - 60.0) < eps) return 1.0 / sqrt(3.0);
+		if (fabs(deg - 90.0) < eps) return 0.0;
+		{
+			double t = tan(rad);
+			if (fabs(t) < 1e-15) {
+				printf("Error: Value undefined for this angle.\n");
+				return 0.0;
+			}
+			return 1.0 / t;
+		}
+	}
+
+	printf("Error: Unknown trig function '%s'\n", name);
+	return 0.0;
+}
+
+static double parseFactor(void) {
+	double val = 0.0;
+
+	if (errorFlag) return 0.0;
+
+	if (currentToken.type == TOK_NUMBER) {
+		val = currentToken.value;
+		advance();
+	}
+	else if (currentToken.type == TOK_ID) {
+		char name[MAX_VAR_NAME];
+		snprintf(name, sizeof(name), "%s", currentToken.text);
+		advance();
+
+		if (currentToken.type == TOK_LPAREN) {
+			advance(); 
+			double arg = parseExpr();
+			if (currentToken.type == TOK_RPAREN) {
+				advance(); 
+			} else {
+				setError("Missing ')' in function call", currentToken.startPos);
+			}
+
+			if (strcmp(name, "sin") == 0 ||
+			        strcmp(name, "cos") == 0 ||
+			        strcmp(name, "tan") == 0 ||
+			        strcmp(name, "cosec") == 0 ||
+			        strcmp(name, "csc") == 0 ||
+			        strcmp(name, "sec") == 0 ||
+			        strcmp(name, "cot") == 0) {
+
+				val = evalTrig(name, arg);
+			}
+			else if (strcmp(name, "sqrt") == 0) val = sqrt(arg);
+			else if (strcmp(name, "log") == 0)  val = log(arg);   
+			else if (strcmp(name, "abs") == 0)  val = fabs(arg);
+			else if (strcmp(name, "exp") == 0)   val = exp(arg);
+			else if (strcmp(name, "log10") == 0) val = log10(arg);
+			else if (strcmp(name, "ceil") == 0)  val = ceil(arg);
+			else if (strcmp(name, "floor") == 0) val = floor(arg);
+			else {
+				printf("Error: Unknown function '%s'\n", name);
+				val = 0.0;
+			}
+		} else {
+			val = getVar(name);
+		}
+	}
+	else if (currentToken.type == TOK_LPAREN) {
+		advance(); 
+		val = parseExpr();
+		if (currentToken.type == TOK_RPAREN) {
+			advance(); 
+		} else {
+			setError("Missing closing parenthesis", currentToken.startPos);
+		}
+	}
+	else if (currentToken.type == TOK_MINUS) {
+		advance();
+		val = -1.0 * parseFactor();
+	}
+	else {
+		setError("Unexpected token in expression", currentToken.startPos);
+	}
+
+	return val;
+}
+
+static double parsePower(void) {
+	double base = parseFactor();
+	if (errorFlag) return 0.0;
+
+	while (currentToken.type == TOK_POW) {
+		advance(); 
+		double exponent = parsePower();
+		if (errorFlag) return 0.0;
+		base = pow(base, exponent);
+	}
+	return base;
+}
+
+static double parseTerm(void) {
+	double left = parsePower();
+	if (errorFlag) return 0.0;
+
+	while (currentToken.type == TOK_MUL ||
+	        currentToken.type == TOK_DIV ||
+	        currentToken.type == TOK_MOD) {
+
+		TokenType op = currentToken.type;
+		advance();
+
+		double right = parsePower();
+		if (errorFlag) return 0.0;
+
+		if (op == TOK_MUL) {
+			left *= right;
+		} else if (op == TOK_DIV) {
+			if (right == 0.0) {
+				printf("Error: Division by zero\n");
+			} else {
+				left /= right;
+			}
+		} else if (op == TOK_MOD) {
+			if (right == 0.0) {
+				printf("Error: Modulo by zero\n");
+			} else {
+				left = fmod(left, right);
+			}
+		}
+	}
+	return left;
+}
+
+static double parseExpr(void) {
+	double left = parseTerm();
+	if (errorFlag) return 0.0;
+
+	while (currentToken.type == TOK_PLUS || currentToken.type == TOK_MINUS) {
+		TokenType op = currentToken.type;
+		advance();
+		double right = parseTerm();
+		if (errorFlag) return 0.0;
+
+		if (op == TOK_PLUS) left += right;
+		else left -= right;
+	}
+	return left;
+}
+
+static void printHelp(void) {
+	printf("Commands:\n");
+	printf("  vars       : List variables\n");
+	printf("  clear      : Clear screen\n");
+	printf("  help       : Show help\n");
+	printf("  prec N     : Set decimal precision (default %d)\n", printPrecision);
+	printf("  END / exit : Quit program\n");
+	printf("Supported:\n");
+	printf("  Math       : +, -, *, /, %%, ^, ()\n");
+	printf("  Funcs      : sin, cos, tan, cosec, sec, cot, log, sqrt, abs\n");
+	printf("  Vars       : x = 10, y = x * 2\n");
+}
+
+static void processCommand(const char *line) {
+	if (currentToken.type == TOK_ID) {
+		if (strcmp(currentToken.text, "END") == 0 || strcmp(currentToken.text, "exit") == 0) {
+			printf("Goodbye!\n");
+			exit(0);
+		}
+		if (strcmp(currentToken.text, "help") == 0) {
+			printHelp();
+			return;
+		}
+		if (strcmp(currentToken.text, "vars") == 0) {
+			listVars();
+			return;
+		}
+		if (strcmp(currentToken.text, "clear") == 0) {
+#ifdef _WIN32
+			system("cls");
+#else
+			system("clear");
+#endif
+			return;
+		}
+		if (strcmp(currentToken.text, "prec") == 0) {
+			advance();
+			if (currentToken.type == TOK_NUMBER) {
+				int p = (int)currentToken.value;
+				if (p < 0) p = 0;
+				if (p > 12) p = 12; 
+				printPrecision = p;
+				printf("Precision set to %d\n", printPrecision);
+			} else {
+				printf("Error: Usage: prec N (N is an integer 0..12)\n");
+			}
+			return;
+		}
+	}
+
+	if (currentToken.type == TOK_ID) {
+		char varName[MAX_VAR_NAME];
+		snprintf(varName, sizeof(varName), "%s", currentToken.text);
+
+		const char *peek = cursor;
+		size_t peekPos = curPos;
+		while (*peek && isspace((unsigned char)*peek)) {
+			peek++;
+			peekPos++;
+		}
+
+		if (*peek == '=') {
+			advance(); 
+			advance(); 
+			clearError();
+			double res = parseExpr();
+			if (errorFlag) {
+				printErrorContext(line);
+				clearError();
+				return;
+			}
+			setVar(varName, res);
+			printf("  %s = %.*f\n", varName, printPrecision, res);
+			return;
+		}
+	}
+
+	clearError();
+	double result = parseExpr();
+	if (errorFlag) {
+		printErrorContext(line);
+		clearError();
+		return;
+	}
+	printf("  = %.*f\n", printPrecision, result);
+}
+void cprint(const char *text) {
+	printf("\033[1;32m%s\033[0m", text);   
+}
+
+
+int main(void) {
+	char buffer[MAX_CMD_LEN];
+	initTable();
+
+	cprint("||=============================================||\n");
+	cprint("||           W E L C O M E   T O               ||\n");
+	cprint("||        B A S I C   C A L C U L A T O R      ||\n");
+	cprint("||=============================================||\n");
+	cprint("||   A simple and interactive expression tool  ||\n");
+	cprint("||=============================================||\n");
+
+
+	printf("\nWould you like to view the commands? (y/n): ");
+
+	char ch;
+	scanf(" %c", &ch);   
+
+	if (ch == 'y' || ch == 'Y') {
+		printHelp();
+	}
+
+	getchar();
+
+
+	for (;;) {
+		printf("\n----------------------------------------\n");
+		printf("Boss I am ready enter your expression or command...\n");
+		printf("Expression: ");
+
+		if (fgets(buffer, sizeof(buffer), stdin) == NULL) break;
+
+		buffer[strcspn(buffer, "\n")] = '\0';
+		if (buffer[0] == '\0') continue;
+
+		cursor = buffer;
+		curPos = 0;
+		clearError();
+		advance();
+
+		processCommand(buffer);
+	}
+
+	return 0;
+}
